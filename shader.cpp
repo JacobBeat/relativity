@@ -3,16 +3,16 @@
 
 const char *vertexShaderSource =
     "#version 330 core\n"
-    "layout(location = 0) in vec3 vertexPosition_modelspace;\n"
+    "layout(location = 0) in vec2 aPos;\n"
+    "uniform vec2 uOffset;\n"
     "void main() {\n"
-    "gl_Position.xyz = vertexPosition_modelspace;\n"
-    "gl_Position.w = 1.0;\n"
-    "}\0";
+    "  gl_Position = vec4(aPos + uOffset, 0.0, 1.0);\n"
+    "}\n";
 const char *fragmentShaderSource = "#version 330 core\n"
-                                   "out vec4 FragColor;"
+                                   "out vec4 FragColor;\n"
                                    "void main() {\n"
-                                   "FragColor = vec4(1.0, 1.0, 1.0, 1.0);\n"
-                                   "}\0";
+                                   "  FragColor = vec4(1.0, 1.0, 1.0, 1.0);\n"
+                                   "}\n";
 
 void checkShaderCompile(GLuint shader, const char *label) {
   int success;

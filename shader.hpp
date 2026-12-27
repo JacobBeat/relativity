@@ -1,6 +1,6 @@
-#include <GL/glew.h>
+#pragma once
 
-#include <GL/gl.h>
+#include <GL/glew.h>
 #include <GLFW/glfw3.h>
 
 void checkShaderCompile(GLuint shader, const char *label);

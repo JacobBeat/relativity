@@ -1,137 +1,134 @@
 #include "3vec.hpp"
 #include "shader.hpp"
 #include <GLFW/glfw3.h>
-#include <array>
 #include <cmath>
+#include <cstddef>
 #include <iostream>
 #include <vector>
 
 constexpr int screen_width = 800;
 constexpr int screen_height = 800;
-constexpr float pi = 3.14159265359;
-
-bool pause = false;
-
-void keyCallback(GLFWwindow *window, int key, int scancode, int action,
-                 int mods);
-void bindVertexData(unsigned int &VAO, unsigned int &VBO, const float *vertices,
-                    int vertex_count);
-void processInput(GLFWwindow *window);
+constexpr double pi = 3.14159265358979323846;
+constexpr float viewport_size = 20.0f;
+constexpr int circle_segments = 50;
+constexpr float particle_radius = 0.02f;
 
 class Particle {
 public:
-  unsigned int VAO, VBO;
-  constexpr static float viewport_size = 20;
-  constexpr static int triangle_count = 50;
-  constexpr static float radius = 0.02;
-  int vertex_count;
-
   vec2 position = vec2(0.0, 0.0);
   vec2 velocity = vec2(0.0, 0.0);
-  double mass;
-  double time = 0.0; // local time
+  double mass = 0.0;
+  double time = 0.0; // coordinate time in the current frame
 
-  void Draw() {}
+  Particle(double x, double y, double vx, double vy, double mass_)
+      : position(x, y), velocity(vx, vy), mass(mass_) {}
 
-  std::vector<float> genVertexData() {
-    std::vector<float> vertices;
-    for (int i = 0; i < triangle_count; i++) {
-      vertices.push_back(position.x / viewport_size);
-      vertices.push_back(position.y / viewport_size);
-      vertices.push_back(0.0);
-
-      vertices.push_back(position.x / viewport_size +
-                         radius * std::cos(2 * pi * i / triangle_count));
-      vertices.push_back(position.y / viewport_size +
-                         radius * std::sin(2 * pi * i / triangle_count));
-      vertices.push_back(0.0);
-
-      vertices.push_back(position.x / viewport_size +
-                         radius * std::cos(2 * pi * (i + 1) / triangle_count));
-      vertices.push_back(position.y / viewport_size +
-                         radius * std::sin(2 * pi * (i + 1) / triangle_count));
-      vertices.push_back(0.0);
-    }
-    return vertices;
+  void update(double dt, double frame_time) {
+    position += velocity * dt;
+    time = frame_time;
   }
 
-  Particle(double x, double y, double vx, double vy, double mass) {
-    this->position = vec2(x, y);
-    this->velocity = vec2(vx, vy);
-    this->mass = mass;
-
-    std::vector<float> vertices = genVertexData();
-    vertex_count = vertices.size();
-    bindVertexData(VAO, VBO, vertices.data(), vertex_count);
-  }
-
-  void update(double dt) {
-    position += (velocity * dt);
-    time += dt;
-
-    std::vector<float> vertices = genVertexData();
-    glBindBuffer(GL_ARRAY_BUFFER, VBO);
-    glBufferData(GL_ARRAY_BUFFER, vertices.size() * sizeof(float),
-                 vertices.data(), GL_STATIC_DRAW);
-  }
-
-  void print() {
+  void print() const {
     std::cout << "\033[K" << "Position (" << position.x << "," << position.y
               << ")\n";
     std::cout << "\033[K" << "Velocity (" << velocity.x << "," << velocity.y
               << ")\n";
     std::cout << "\033[K" << "Time " << time << "\n";
-    std::cout << std::flush;
   }
 };
 
 class Frame {
 public:
+  std::vector<Particle> initial_particles;
   std::vector<Particle> particles;
-  vec2 origin_position = vec2(0.0, 0.0);
-  vec2 origin_velocity = vec2(0.0, 0.0);
+  double frame_velocity = 0.0;
   double time = 0.0;
+  std::size_t active_frame = 0;
 
-  // Transforms not along x can be done by rotating such that x is in direction
-  // of boost
-  void lorentz_transform(double x_velocity) {
-    double beta = x_velocity / vec3::c;
-    double gamma = 1 / std::sqrt(1 - (beta * beta));
-    for (Particle &p : particles) {
-      double new_x = gamma * (p.position.x - x_velocity * p.time);
-      double new_t = gamma * (p.time - (beta / vec3::c) * p.position.x);
-      double new_vx = (p.velocity.x - x_velocity) /
-                      (1 - (p.velocity.x * x_velocity) / (vec3::c * vec3::c));
-      double new_vy =
-          p.velocity.y /
-          (gamma * (1 - (p.velocity.x * x_velocity) / (vec3::c * vec3::c)));
-      p.position.x = new_x;
-      p.time = new_t;
-      p.velocity.x = new_vx;
-      p.velocity.y = new_vy;
+  // Boost from the base (initial) inertial frame by x_velocity along +x.
+  // Because each particle transforms to a different coordinate time t',
+  // propagate every free particle along its worldline to the common frame
+  // time so all drawn positions represent a simultaneous slice.
+  // Computing from initial_particles avoids accumulated floating-point drift
+  // and the simultaneity-slice collapse caused by repeated back-and-forth
+  // boosts (note: if forces/collisions are added later, boost from current
+  // worldline histories instead).
+  void switchFrame(double x_velocity) {
+    const double beta = x_velocity / vec3::c;
+    if (std::abs(beta) >= 1.0) {
+      return;
+    }
+    const double gamma = 1.0 / std::sqrt(1.0 - beta * beta);
+    const double inv_c2 = 1.0 / (vec3::c * vec3::c);
+
+    frame_velocity = x_velocity;
+    for (std::size_t i = 0; i < initial_particles.size(); ++i) {
+      const Particle &src = initial_particles[i];
+      Particle &dst = particles[i];
+
+      const double new_x = gamma * (src.position.x - x_velocity * src.time);
+      const double new_t = gamma * (src.time - (beta / vec3::c) * src.position.x);
+      const double denom = 1.0 - (src.velocity.x * x_velocity) * inv_c2;
+      const double new_vx = (src.velocity.x - x_velocity) / denom;
+      const double new_vy = src.velocity.y / (gamma * denom);
+
+      const double dt_sync = time - new_t;
+      dst.velocity = vec2(new_vx, new_vy);
+      dst.position =
+          vec2(new_x + new_vx * dt_sync, src.position.y + new_vy * dt_sync);
+      dst.time = time;
+      dst.mass = src.mass;
     }
   }
-  // Should use a general 2d transform but this is a quick solution
-  void obj_Inertial_Frame(Particle &p) { lorentz_transform(p.velocity.x); }
+
+  void switchToParticle(std::size_t index) {
+    if (index >= initial_particles.size()) {
+      return;
+    }
+    active_frame = index;
+    switchFrame(initial_particles[index].velocity.x);
+  }
+
+  void reset() {
+    particles = initial_particles;
+    frame_velocity = 0.0;
+    time = 0.0;
+    active_frame = 0;
+  }
 
   void update(double dt) {
+    time += dt;
     for (Particle &p : particles) {
-      p.update(dt);
+      p.update(dt, time);
     }
   }
 
-  void printInfo() {
-    for (int i = 0; i < particles.size(); i++) {
+  void printInfo() const {
+    std::cout << "\033[K" << "Frame: " << active_frame
+              << " (v = " << frame_velocity << ", t = " << time << ")\n";
+    for (std::size_t i = 0; i < particles.size(); ++i) {
       std::cout << "\033[K" << "Particle: " << i + 1 << "\n";
       particles[i].print();
     }
-    std::cout << "\033[" << 4 * particles.size() << "A";
+    std::cout << "\033[" << (1 + 4 * particles.size()) << "A" << std::flush;
   }
 
-  void addParticle(const Particle &p) { particles.push_back(p); }
-
-  Frame(const std::vector<Particle> &p_system) { this->particles = p_system; }
+  void addParticle(const Particle &p) {
+    initial_particles.push_back(p);
+    particles.push_back(p);
+  }
 };
+
+struct AppState {
+  Frame sys;
+  bool paused = false;
+};
+
+int createCircleMesh(unsigned int &VAO, unsigned int &VBO, float radius,
+                     int segments);
+void framebufferSizeCallback(GLFWwindow *window, int width, int height);
+void keyCallback(GLFWwindow *window, int key, int scancode, int action,
+                 int mods);
 
 int main() {
   if (!glfwInit()) {
@@ -140,105 +137,148 @@ int main() {
   glfwWindowHint(GLFW_CONTEXT_VERSION_MAJOR, 3);
   glfwWindowHint(GLFW_CONTEXT_VERSION_MINOR, 3);
   glfwWindowHint(GLFW_OPENGL_PROFILE, GLFW_OPENGL_CORE_PROFILE);
-  GLFWwindow *window =
-      glfwCreateWindow(screen_width, screen_height, "3D Window", NULL, NULL);
+  GLFWwindow *window = glfwCreateWindow(screen_width, screen_height,
+                                        "Relativity Simulation", nullptr,
+                                        nullptr);
 
   if (!window) {
     glfwTerminate();
     return -1;
   }
+
+  AppState state;
+  state.sys.addParticle(Particle(0.0, 0.0, 0.0, 0.0, 2.0));
+  state.sys.addParticle(Particle(0.0, 1.0, -0.2, 0.0, 2.0));
+  state.sys.addParticle(Particle(0.0, 1.5, -0.5, 0.0, 2.0));
+  state.sys.addParticle(Particle(0.0, 2.0, -0.8, 0.0, 2.0));
+  state.sys.addParticle(Particle(0.0, 2.5, -0.9, 0.0, 2.0));
+  state.sys.addParticle(Particle(0.0, 3.0, -0.99, 0.0, 2.0));
+  state.sys.addParticle(Particle(1.0, 0.0, 0.0, 0.2, 2.0));
+
+  glfwSetWindowUserPointer(window, &state);
   glfwSetKeyCallback(window, keyCallback);
+  glfwSetFramebufferSizeCallback(window, framebufferSizeCallback);
   glfwMakeContextCurrent(window);
   glfwSwapInterval(1);
-  glewInit();
+
+  glewExperimental = GL_TRUE;
+  GLenum glewErr = glewInit();
+  // On native Wayland (EGL), Fedora's GLX build of GLEW returns
+  // GLEW_ERROR_NO_GLX_DISPLAY (4) after already loading OpenGL entry points.
+  if (glewErr != GLEW_OK && glewErr != GLEW_ERROR_NO_GLX_DISPLAY) {
+    std::cerr << "Failed to initialize GLEW: " << glewGetErrorString(glewErr)
+              << "\n";
+    glfwDestroyWindow(window);
+    glfwTerminate();
+    return -1;
+  }
+  if (!glCreateShader || !glGenVertexArrays) {
+    std::cerr << "OpenGL core functions failed to load (GLEW status: "
+              << glewGetErrorString(glewErr) << ")\n";
+    glfwDestroyWindow(window);
+    glfwTerminate();
+    return -1;
+  }
 
   glViewport(0, 0, screen_width, screen_height);
 
   GLuint shaderProgram = createShaders();
+  GLint offsetLoc = glGetUniformLocation(shaderProgram, "uOffset");
 
-  std::vector<Particle> particles;
-  Frame sys = Frame(particles);
-  sys.addParticle(Particle(0.0, 0.0, 0.0, 0.0, 2));
-  sys.addParticle(Particle(0.0, 1.0, -0.2, 0.0, 2));
-  sys.addParticle(Particle(0.0, 1.5, -0.5, 0.0, 2));
-  sys.addParticle(Particle(0.0, 2.0, -0.8, 0.0, 2));
-  sys.addParticle(Particle(0.0, 2.5, -0.9, 0.0, 2));
-  sys.addParticle(Particle(0.0, 3.0, -0.99, 0.0, 2));
-  sys.addParticle(Particle(1.0, 0.0, 0.0, 0.2, 2));
+  unsigned int circleVAO = 0;
+  unsigned int circleVBO = 0;
+  int circleVertexCount =
+      createCircleMesh(circleVAO, circleVBO, particle_radius, circle_segments);
 
-  float lastFrame = 0;
-  float dt;
+  double lastFrame = glfwGetTime();
 
   while (!glfwWindowShouldClose(window)) {
-    float currentFrame = glfwGetTime();
-    dt = currentFrame - lastFrame;
+    double currentFrame = glfwGetTime();
+    double dt = currentFrame - lastFrame;
     lastFrame = currentFrame;
-    if (glfwGetKey(window, GLFW_KEY_0) == GLFW_PRESS) {
-      sys.lorentz_transform(sys.particles[0].velocity.x);
-    }
-    if (glfwGetKey(window, GLFW_KEY_1) == GLFW_PRESS) {
-      sys.lorentz_transform(sys.particles[1].velocity.x);
-    }
-    if (glfwGetKey(window, GLFW_KEY_2) == GLFW_PRESS) {
-      sys.lorentz_transform(sys.particles[2].velocity.x);
+
+    if (!state.paused) {
+      state.sys.update(dt);
     }
 
-    if (glfwGetKey(window, GLFW_KEY_3) == GLFW_PRESS) {
-      sys.lorentz_transform(sys.particles[3].velocity.x);
-    }
-    if (glfwGetKey(window, GLFW_KEY_4) == GLFW_PRESS) {
-      sys.lorentz_transform(sys.particles[4].velocity.x);
-    }
-    if (glfwGetKey(window, GLFW_KEY_5) == GLFW_PRESS) {
-      sys.lorentz_transform(sys.particles[5].velocity.x);
-    }
-
-    glClearColor(0.0, 0.0, 0.0, 1.0);
+    glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
     glClear(GL_COLOR_BUFFER_BIT);
 
     glUseProgram(shaderProgram);
-    for (Particle &p : sys.particles) {
-      glBindVertexArray(p.VAO);
-      glDrawArrays(GL_TRIANGLES, 0, p.vertex_count / 3);
-      if (!pause) {
-        p.update(dt);
-      }
+    glBindVertexArray(circleVAO);
+    for (const Particle &p : state.sys.particles) {
+      glUniform2f(offsetLoc,
+                  static_cast<float>(p.position.x / viewport_size),
+                  static_cast<float>(p.position.y / viewport_size));
+      glDrawArrays(GL_TRIANGLE_FAN, 0, circleVertexCount);
     }
-    sys.printInfo();
+
+    state.sys.printInfo();
     glfwSwapBuffers(window);
     glfwPollEvents();
   }
 
+  glDeleteVertexArrays(1, &circleVAO);
+  glDeleteBuffers(1, &circleVBO);
+  glDeleteProgram(shaderProgram);
   glfwDestroyWindow(window);
   glfwTerminate();
   return 0;
 }
 
-void bindVertexData(unsigned int &VAO, unsigned int &VBO, const float *vertices,
-                    int vertex_count) {
+int createCircleMesh(unsigned int &VAO, unsigned int &VBO, float radius,
+                     int segments) {
+  std::vector<float> vertices;
+  vertices.reserve(static_cast<std::size_t>(segments + 2) * 2);
+
+  // Center vertex for triangle fan
+  vertices.push_back(0.0f);
+  vertices.push_back(0.0f);
+
+  for (int i = 0; i <= segments; ++i) {
+    const double angle = 2.0 * pi * i / segments;
+    vertices.push_back(radius * static_cast<float>(std::cos(angle)));
+    vertices.push_back(radius * static_cast<float>(std::sin(angle)));
+  }
+
   glGenVertexArrays(1, &VAO);
   glGenBuffers(1, &VBO);
 
   glBindVertexArray(VAO);
   glBindBuffer(GL_ARRAY_BUFFER, VBO);
-  glBufferData(GL_ARRAY_BUFFER, vertex_count * sizeof(float), vertices,
-               GL_STATIC_DRAW);
+  glBufferData(GL_ARRAY_BUFFER,
+               static_cast<GLsizeiptr>(vertices.size() * sizeof(float)),
+               vertices.data(), GL_STATIC_DRAW);
 
-  glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, 3 * sizeof(float), (void *)0);
+  glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 2 * sizeof(float),
+                        static_cast<void *>(nullptr));
   glEnableVertexAttribArray(0);
   glBindVertexArray(0);
+
+  return segments + 2;
 }
 
-void keyCallback(GLFWwindow *window, int key, int scancode, int action,
-                 int mods) {
-  if (glfwGetKey(window, GLFW_KEY_ESCAPE) == GLFW_PRESS) {
+void framebufferSizeCallback(GLFWwindow * /*window*/, int width, int height) {
+  glViewport(0, 0, width, height);
+}
+
+void keyCallback(GLFWwindow *window, int key, int /*scancode*/, int action,
+                 int /*mods*/) {
+  if (action != GLFW_PRESS) {
+    return;
+  }
+  auto *state = static_cast<AppState *>(glfwGetWindowUserPointer(window));
+  if (!state) {
+    return;
+  }
+
+  if (key == GLFW_KEY_ESCAPE) {
     glfwSetWindowShouldClose(window, true);
-  }
-  if (glfwGetKey(window, GLFW_KEY_SPACE) == GLFW_PRESS) {
-    pause = !pause;
-  }
-  if (glfwGetMouseButton(window, GLFW_MOUSE_BUTTON_1) == GLFW_PRESS) {
-    double xpos, ypos;
-    glfwGetCursorPos(window, &xpos, &ypos);
+  } else if (key == GLFW_KEY_SPACE) {
+    state->paused = !state->paused;
+  } else if (key == GLFW_KEY_R) {
+    state->sys.reset();
+  } else if (key >= GLFW_KEY_0 && key <= GLFW_KEY_5) {
+    state->sys.switchToParticle(static_cast<std::size_t>(key - GLFW_KEY_0));
   }
 }
