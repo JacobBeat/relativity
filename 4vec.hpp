@@ -1,5 +1,7 @@
 #pragma once
 
+#include <array>
+
 // 3-d vector for purely spatial components
 struct vec3 {
   double x;
@@ -22,7 +24,7 @@ struct vec3 {
   vec3(double x_, double y_, double z_);
 };
 
-// Relativistic 4-vectors (3+1), all components assumed contravariant
+// Relativistic 4-vectors (3+1), all components assumed contravariant: (x, y, z, t)
 struct vec4 {
   static constexpr double c = 1.0;
   double x;
@@ -51,13 +53,33 @@ struct vec4 {
   vec4(double x_, double y_, double z_, double t_);
 };
 
+// Row-major 4x4 matrix representing a general homogeneous Lorentz
+// transformation Lambda in O(1, 3) acting on (x, y, z, t).
+struct mat4 {
+  std::array<std::array<double, 4>, 4> m{};
+
+  static mat4 identity();
+  static mat4 rotation(const vec3 &axis, double angle_rad);
+  static mat4 boost(const vec3 &boost_velocity);
+
+  mat4 operator*(const mat4 &rhs) const;
+  vec4 operator*(const vec4 &v) const;
+
+  // Minkowski inverse: Lambda^{-1} = eta^{-1} * Lambda^T * eta
+  // (exact for any orthogonal Lorentz transformation in O(1, 3)).
+  mat4 inverse() const;
+
+  // Velocity of this frame's spatial origin in the original (base) frame.
+  vec3 frameVelocity() const;
+};
+
 double dot(const vec3 &v1, const vec3 &v2);
 double dot(const vec4 &v1, const vec4 &v2);
 
-// General 3+1 Lorentz boost of a spacetime event into a frame moving at
-// boost_velocity relative to the event's frame (requires |boost_velocity| < c).
-vec4 lorentzBoost(const vec4 &event, const vec3 &boost_velocity);
+// Transform a 3-velocity under an arbitrary Lorentz transformation Lambda
+// by transforming the tangent 4-vector w = (vx, vy, vz, 1) and dividing by w'.t.
+vec3 transformVelocity(const mat4 &lambda, const vec3 &velocity);
 
-// General 3D relativistic velocity transformation into a frame moving at
-// boost_velocity relative to the velocity's frame (requires |boost_velocity| < c).
+// Convenience wrappers for pure 3+1 boosts (requires |boost_velocity| < c).
+vec4 lorentzBoost(const vec4 &event, const vec3 &boost_velocity);
 vec3 boostVelocity(const vec3 &velocity, const vec3 &boost_velocity);

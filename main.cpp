@@ -5,12 +5,14 @@
 #include <cmath>
 #include <cstddef>
 #include <iostream>
+#include <limits>
+#include <string>
 #include <vector>
 
 constexpr int screen_width = 800;
 constexpr int screen_height = 800;
 constexpr double pi = 3.14159265358979323846;
-constexpr float particle_radius = 0.4f;
+constexpr float particle_radius = 0.2f;
 constexpr int sphere_stacks = 16;
 constexpr int sphere_sectors = 24;
 
@@ -43,40 +45,63 @@ class Frame {
 public:
   std::vector<Particle> initial_particles;
   std::vector<Particle> particles;
+  std::size_t base_particle_count = 0;
+  mat4 transform = mat4::identity();
   vec3 frame_velocity = vec3(0.0, 0.0, 0.0);
   double time = 0.0;
   std::size_t active_frame = 0;
 
-  // Boost from the base (initial) inertial frame by boost_velocity (general
-  // 3+1 Lorentz boost). Because each particle transforms to a different
-  // coordinate time t', propagate every free particle along its worldline to
-  // the common frame time so all drawn positions represent a simultaneous
-  // slice. Computing from initial_particles avoids accumulated floating-point
-  // drift and the simultaneity-slice collapse caused by repeated back-and-forth
+  // Apply any general homogeneous Lorentz transformation Lambda in O(1, 3)
+  // (arbitrary composition of rotations and boosts) from the base inertial
+  // frame. Because each particle transforms to a different coordinate time t',
+  // propagate every free particle along its worldline to the common frame
+  // time so all drawn positions represent a simultaneous slice.
+  // Computing from initial_particles avoids accumulated floating-point drift
+  // and the simultaneity-slice collapse caused by repeated back-and-forth
   // boosts (note: if forces/collisions are added later, boost from current
   // worldline histories instead).
-  void switchFrame(const vec3 &boost_velocity) {
-    const double beta2 = boost_velocity.lensq() / (vec4::c * vec4::c);
-    if (beta2 >= 1.0) {
-      return;
-    }
-
-    frame_velocity = boost_velocity;
+  void applyTransform(const mat4 &lambda) {
+    transform = lambda;
+    frame_velocity = transform.frameVelocity();
     for (std::size_t i = 0; i < initial_particles.size(); ++i) {
       const Particle &src = initial_particles[i];
       Particle &dst = particles[i];
 
       const vec4 event(src.position.x, src.position.y, src.position.z,
                        src.time);
-      const vec4 boosted = lorentzBoost(event, boost_velocity);
-      const vec3 new_v = boostVelocity(src.velocity, boost_velocity);
+      const vec4 transformed = transform * event;
+      const vec3 new_v = transformVelocity(transform, src.velocity);
 
-      const double dt_sync = time - boosted.t;
+      const double dt_sync = time - transformed.t;
       dst.velocity = new_v;
-      dst.position = vec3(boosted.x, boosted.y, boosted.z) + new_v * dt_sync;
+      dst.position =
+          vec3(transformed.x, transformed.y, transformed.z) + new_v * dt_sync;
       dst.time = time;
       dst.mass = src.mass;
     }
+  }
+
+  // Compose an additional Lorentz transformation on top of the current frame.
+  void composeTransform(const mat4 &step) { applyTransform(step * transform); }
+
+  void rotateFrame(const vec3 &axis, double angle_rad) {
+    composeTransform(mat4::rotation(axis, angle_rad));
+  }
+
+  void boostFrame(const vec3 &boost_velocity) {
+    const double beta2 = boost_velocity.lensq() / (vec4::c * vec4::c);
+    if (beta2 >= 1.0) {
+      return;
+    }
+    composeTransform(mat4::boost(boost_velocity));
+  }
+
+  void switchFrame(const vec3 &boost_velocity) {
+    const double beta2 = boost_velocity.lensq() / (vec4::c * vec4::c);
+    if (beta2 >= 1.0) {
+      return;
+    }
+    applyTransform(mat4::boost(boost_velocity));
   }
 
   void switchToParticle(std::size_t index) {
@@ -87,8 +112,46 @@ public:
     switchFrame(initial_particles[index].velocity);
   }
 
+  void cycleParticle(int delta) {
+    const std::size_t count = initial_particles.size();
+    if (count == 0) {
+      return;
+    }
+    const std::size_t step = static_cast<std::size_t>(
+        (delta % static_cast<int>(count)) + static_cast<int>(count));
+    switchToParticle((active_frame + step) % count);
+  }
+
+  // Spawn a particle at the current frame's origin (0, 0, 0) at the current
+  // frame time moving at frame_velocity (must satisfy |v| < c).
+  bool spawnParticle(const vec3 &vel_in_current_frame, double mass = 2.0) {
+    if (vel_in_current_frame.lensq() >= vec4::c * vec4::c) {
+      return false;
+    }
+    const mat4 inv = transform.inverse();
+    const vec4 base_event = inv * vec4(0.0, 0.0, 0.0, time);
+    const vec3 base_vel = transformVelocity(inv, vel_in_current_frame);
+
+    Particle p(base_event.x, base_event.y, base_event.z, base_vel.x, base_vel.y,
+               base_vel.z, mass);
+    p.time = base_event.t;
+    initial_particles.push_back(p);
+    particles.push_back(p);
+    applyTransform(transform);
+    return true;
+  }
+
+  void markBaseParticles() { base_particle_count = initial_particles.size(); }
+
   void reset() {
+    if (initial_particles.size() > base_particle_count) {
+      initial_particles.erase(
+          initial_particles.begin() +
+              static_cast<std::ptrdiff_t>(base_particle_count),
+          initial_particles.end());
+    }
     particles = initial_particles;
+    transform = mat4::identity();
     frame_velocity = vec3(0.0, 0.0, 0.0);
     time = 0.0;
     active_frame = 0;
@@ -101,10 +164,15 @@ public:
     }
   }
 
-  void printInfo(const Camera &camera) const {
-    std::cout << "\033[K" << "Frame: " << active_frame << " (v = ("
-              << frame_velocity.x << ", " << frame_velocity.y << ", "
-              << frame_velocity.z << "), t = " << time << ")\n";
+  void printInfo(const Camera &camera, const std::string &status) const {
+    std::cout << "\033[K" << "Frame: " << active_frame << "/"
+              << particles.size() << " (v = (" << frame_velocity.x << ", "
+              << frame_velocity.y << ", " << frame_velocity.z
+              << "), t = " << time << ")";
+    if (!status.empty()) {
+      std::cout << " | " << status;
+    }
+    std::cout << "\n";
     std::cout << "\033[K" << "Camera: (" << camera.position.x << ", "
               << camera.position.y << ", " << camera.position.z
               << ") yaw=" << camera.yawDeg << " pitch=" << camera.pitchDeg
@@ -113,7 +181,9 @@ public:
       std::cout << "\033[K" << "Particle: " << i + 1 << "\n";
       particles[i].print();
     }
-    std::cout << "\033[" << (2 + 4 * particles.size()) << "A" << std::flush;
+    // Clear any leftover lines (e.g. after reset deletes created particles).
+    std::cout << "\033[J\033[" << (2 + 4 * particles.size()) << "A"
+              << std::flush;
   }
 
   void addParticle(const Particle &p) {
@@ -126,16 +196,19 @@ struct AppState {
   Frame sys;
   Camera camera;
   bool paused = false;
+  bool spawnRequested = false;
   bool dragging = false;
   double lastMouseX = 0.0;
   double lastMouseY = 0.0;
   int fbWidth = screen_width;
   int fbHeight = screen_height;
+  std::string status;
 };
 
 int createSphereMesh(unsigned int &VAO, unsigned int &VBO, unsigned int &EBO,
                      float radius, int stacks, int sectors);
 int createGridAndAxesMesh(unsigned int &VAO, unsigned int &VBO);
+void promptSpawnParticle(AppState &state);
 void processCameraInput(GLFWwindow *window, Camera &camera, double dt);
 void framebufferSizeCallback(GLFWwindow *window, int width, int height);
 void keyCallback(GLFWwindow *window, int key, int scancode, int action,
@@ -168,6 +241,7 @@ int main() {
   state.sys.addParticle(Particle(0.0, 3.0, 0.0, -0.99, 0.0, 0.0, 2.0));
   state.sys.addParticle(Particle(1.0, 0.0, 0.0, 0.0, 0.2, 0.0, 2.0));
   state.sys.addParticle(Particle(0.0, 0.0, 1.0, 0.3, 0.2, -0.5, 2.0));
+  state.sys.markBaseParticles();
 
   glfwSetWindowUserPointer(window, &state);
   glfwSetKeyCallback(window, keyCallback);
@@ -215,9 +289,9 @@ int main() {
   unsigned int sphereVAO = 0;
   unsigned int sphereVBO = 0;
   unsigned int sphereEBO = 0;
-  int sphereIndexCount = createSphereMesh(
-      sphereVAO, sphereVBO, sphereEBO, particle_radius, sphere_stacks,
-      sphere_sectors);
+  int sphereIndexCount =
+      createSphereMesh(sphereVAO, sphereVBO, sphereEBO, particle_radius,
+                       sphere_stacks, sphere_sectors);
 
   unsigned int gridVAO = 0;
   unsigned int gridVBO = 0;
@@ -226,6 +300,12 @@ int main() {
   double lastFrame = glfwGetTime();
 
   while (!glfwWindowShouldClose(window)) {
+    if (state.spawnRequested) {
+      state.spawnRequested = false;
+      promptSpawnParticle(state);
+      lastFrame = glfwGetTime();
+    }
+
     double currentFrame = glfwGetTime();
     double dt = currentFrame - lastFrame;
     lastFrame = currentFrame;
@@ -235,11 +315,10 @@ int main() {
       state.sys.update(dt);
     }
 
-    const float aspect =
-        (state.fbHeight > 0)
-            ? static_cast<float>(state.fbWidth) /
-                  static_cast<float>(state.fbHeight)
-            : 1.0f;
+    const float aspect = (state.fbHeight > 0)
+                             ? static_cast<float>(state.fbWidth) /
+                                   static_cast<float>(state.fbHeight)
+                             : 1.0f;
     const Mat4f view = state.camera.getViewMatrix();
     const Mat4f proj = state.camera.getProjectionMatrix(aspect);
 
@@ -273,7 +352,7 @@ int main() {
       glDrawElements(GL_TRIANGLES, sphereIndexCount, GL_UNSIGNED_INT, nullptr);
     }
 
-    state.sys.printInfo(state.camera);
+    state.sys.printInfo(state.camera, state.status);
     glfwSwapBuffers(window);
     glfwPollEvents();
   }
@@ -427,6 +506,34 @@ int createGridAndAxesMesh(unsigned int &VAO, unsigned int &VBO) {
   return static_cast<int>(vertices.size() / 6);
 }
 
+void promptSpawnParticle(AppState &state) {
+  std::cout << "\033[JEnter new particle velocity (vx vy vz, |v| < " << vec4::c
+            << "): " << std::flush;
+
+  double vx = 0.0;
+  double vy = 0.0;
+  double vz = 0.0;
+  if (!(std::cin >> vx >> vy >> vz)) {
+    if (std::cin.eof()) {
+      state.status = "Spawn cancelled (stdin closed)";
+      return;
+    }
+    std::cin.clear();
+    std::cin.ignore(std::numeric_limits<std::streamsize>::max(), '\n');
+    state.status = "Spawn cancelled (invalid input)";
+  } else {
+    std::cin.ignore(std::numeric_limits<std::streamsize>::max(), '\n');
+    if (state.sys.spawnParticle(vec3(vx, vy, vz))) {
+      state.status = "Added particle (frame " +
+                     std::to_string(state.sys.particles.size() - 1) + ")";
+    } else {
+      state.status = "Rejected particle (|v| must be < c)";
+    }
+  }
+  // Overwrite the prompt line on the next info redraw.
+  std::cout << "\033[1A\033[J" << std::flush;
+}
+
 void processCameraInput(GLFWwindow *window, Camera &camera, double dt) {
   const float velocity = camera.moveSpeed * static_cast<float>(dt);
   const Vec3f front = camera.getFront();
@@ -471,14 +578,34 @@ void keyCallback(GLFWwindow *window, int key, int /*scancode*/, int action,
     return;
   }
 
+  constexpr double rotStep = pi / 12.0; // 15 degrees per press
   if (key == GLFW_KEY_ESCAPE) {
     glfwSetWindowShouldClose(window, true);
   } else if (key == GLFW_KEY_SPACE) {
     state->paused = !state->paused;
   } else if (key == GLFW_KEY_R) {
     state->sys.reset();
+    state->status = "Reset to initial particles";
+  } else if (key == GLFW_KEY_N) {
+    state->spawnRequested = true;
   } else if (key == GLFW_KEY_C) {
     state->camera.reset();
+  } else if (key == GLFW_KEY_RIGHT || key == GLFW_KEY_UP) {
+    state->sys.cycleParticle(1);
+  } else if (key == GLFW_KEY_LEFT || key == GLFW_KEY_DOWN) {
+    state->sys.cycleParticle(-1);
+  } else if (key == GLFW_KEY_I) {
+    state->sys.rotateFrame(vec3(1.0, 0.0, 0.0), rotStep);
+  } else if (key == GLFW_KEY_K) {
+    state->sys.rotateFrame(vec3(1.0, 0.0, 0.0), -rotStep);
+  } else if (key == GLFW_KEY_J) {
+    state->sys.rotateFrame(vec3(0.0, 1.0, 0.0), rotStep);
+  } else if (key == GLFW_KEY_L) {
+    state->sys.rotateFrame(vec3(0.0, 1.0, 0.0), -rotStep);
+  } else if (key == GLFW_KEY_U) {
+    state->sys.rotateFrame(vec3(0.0, 0.0, 1.0), rotStep);
+  } else if (key == GLFW_KEY_O) {
+    state->sys.rotateFrame(vec3(0.0, 0.0, 1.0), -rotStep);
   } else if (key >= GLFW_KEY_0 && key <= GLFW_KEY_9) {
     state->sys.switchToParticle(static_cast<std::size_t>(key - GLFW_KEY_0));
   }
