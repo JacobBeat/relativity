@@ -6,3 +6,4 @@
 void checkShaderCompile(GLuint shader, const char *label);
 void checkProgramLink(GLuint program);
 GLuint createShaders();
+GLuint createLineShaders();
